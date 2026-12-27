@@ -291,13 +291,13 @@ socket.onmessage = async (message) => {
           {!loading &&
             !error &&
             liveMatches.map((match) => {
-              const firstInnings = match.inningsScores.find(
-                (innings) => innings.innings === 1
-              );
+              // const firstInnings = match.inningsScores.find(
+              //   (innings) => innings.innings === 1
+              // );
 
-              const secondInnings = match.inningsScores.find(
-                (innings) => innings.innings === 2
-              );
+              // const secondInnings = match.inningsScores.find(
+              //   (innings) => innings.innings === 2
+              // );
 
               const currentInnings = match.inningsScores.find(
                 (innings) => innings.innings === match.currentInnings
