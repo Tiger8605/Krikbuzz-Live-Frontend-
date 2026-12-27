@@ -8,7 +8,7 @@ import type { AxiosRequestConfig, AxiosResponse } from "axios";
 
 export const BASE_URL =
   import.meta.env.VITE_API_BASE_URL ||
-  "http://localhost:5000/api";
+  "https://krikbuzz-live-backend-uhr9.onrender.com/api";
 
 /* =========================================
    WEBSOCKET URL
@@ -16,7 +16,7 @@ export const BASE_URL =
 
 export const WS_BASE_URL =
   import.meta.env.VITE_WS_BASE_URL ||
-  "ws://localhost:5000/ws";
+  "wss://krikbuzz-live-backend-uhr9.onrender.com/ws";
 
 /* =========================================
    AXIOS INSTANCE
