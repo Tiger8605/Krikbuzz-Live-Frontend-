@@ -1,8 +1,10 @@
-
 import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
+import { colors } from "../common/Colors";
 import Navbar from "../ui/Components/Navbar";
-import API, { URL_PATH, getMatchWebSocketUrl  } from "../common/API";
+import API, { URL_PATH, getMatchWebSocketUrl } from "../common/API";
+import { useAuth } from "../context/AuthContext";
+import ChatPanel from "../ui/Components/ChatPanel";
 
 interface Team {
   name: string;
@@ -49,6 +51,16 @@ interface BallsResponse {
   balls: Ball[];
 }
 
+interface Prediction {
+  _id: string;
+  matchId: string;
+  targetSeq: number;
+  predictedRuns: number;
+  predictedWicket: boolean;
+  points: number;
+  isScored: boolean;
+}
+
 export default function MatchDetailsPage() {
   const { id } = useParams<{ id: string }>();
 
@@ -59,6 +71,21 @@ export default function MatchDetailsPage() {
 
   const lastSeqRef = useRef(0);
 
+  const { isAuthenticated } = useAuth();
+
+  const [predictedRuns, setPredictedRuns] = useState<number | null>(null);
+  const [predictedWicket, setPredictedWicket] = useState(false);
+  const [predictionLoading, setPredictionLoading] = useState(false);
+  const [predictionMessage, setPredictionMessage] = useState("");
+  const [predictionError, setPredictionError] = useState("");
+
+  const [myPredictions, setMyPredictions] = useState<Prediction[]>([]);
+
+  // AI Match Q&A state
+  const [question, setQuestion] = useState("");
+  const [aiAnswer, setAiAnswer] = useState("");
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState("");
 
   // 1. Fetch initial match details
   useEffect(() => {
@@ -108,7 +135,7 @@ export default function MatchDetailsPage() {
       if (!isActive) return;
 
       socket = new WebSocket(
-        getMatchWebSocketUrl(match.matchId, lastSeqRef.current)
+        getMatchWebSocketUrl(match.matchId, lastSeqRef.current),
       );
 
       socket.onopen = () => {
@@ -138,11 +165,31 @@ export default function MatchDetailsPage() {
             // Get the latest authoritative scoreboard
             const response = await API<MatchResponse>(
               "GET",
-              URL_PATH.MatchById(match.matchId)
+              URL_PATH.MatchById(match.matchId),
             );
 
             if (isActive) {
               setMatch(response.match);
+            }
+          }
+
+          // Refresh predictions after a new ball arrives
+          if (isAuthenticated) {
+            try {
+              const predictionResponse = await API<{
+                success: boolean;
+                predictions: Prediction[];
+              }>("GET", URL_PATH.MyPredictions);
+
+              if (isActive) {
+                setMyPredictions(
+                  predictionResponse.predictions.filter(
+                    (prediction) => prediction.matchId === match.matchId,
+                  ),
+                );
+              }
+            } catch (error) {
+              console.error("Failed to refresh predictions:", error);
             }
           }
 
@@ -151,8 +198,8 @@ export default function MatchDetailsPage() {
               previousBalls.map((ball) =>
                 ball.seq === event.seq
                   ? { ...ball, aiCommentary: event.commentary }
-                  : ball
-              )
+                  : ball,
+              ),
             );
           }
         } catch (error) {
@@ -181,6 +228,134 @@ export default function MatchDetailsPage() {
     };
   }, [match?.matchId]);
 
+  const handleSubmitPrediction = async () => {
+    if (!match) return;
+
+    if (!isAuthenticated) {
+      setPredictionError("Please log in to submit a prediction.");
+      return;
+    }
+
+    if (predictedRuns === null) {
+      setPredictionError("Please select your predicted runs.");
+      return;
+    }
+
+    try {
+      setPredictionLoading(true);
+      setPredictionError("");
+      setPredictionMessage("");
+
+      const response = await API<{
+        success: boolean;
+        message?: string;
+        prediction?: unknown;
+      }>("POST", URL_PATH.Predictions, {
+        matchId: match.matchId,
+        predictedRuns,
+        predictedWicket,
+      });
+
+      setPredictionMessage(
+        response.message || "Your prediction was submitted successfully!",
+      );
+
+      // Refresh predictions from backend
+      const predictionResponse = await API<{
+        success: boolean;
+        predictions: Prediction[];
+      }>("GET", URL_PATH.MyPredictions);
+
+      setMyPredictions(
+        predictionResponse.predictions.filter(
+          (prediction) => prediction.matchId === match.matchId,
+        ),
+      );
+
+      setPredictedRuns(null);
+      setPredictedWicket(false);
+    } catch (error: any) {
+      console.error("Prediction submission failed:", error);
+
+      setPredictionError(
+        error.response?.data?.message ||
+          "Unable to submit prediction. Please try again.",
+      );
+    } finally {
+      setPredictionLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isAuthenticated || !match?.matchId) {
+      setMyPredictions([]);
+      return;
+    }
+
+    const fetchMyPredictions = async () => {
+      try {
+        const response = await API<{
+          success: boolean;
+          predictions: Prediction[];
+        }>("GET", URL_PATH.MyPredictions);
+
+        setMyPredictions(
+          response.predictions.filter(
+            (prediction) => prediction.matchId === match.matchId,
+          ),
+        );
+      } catch (error) {
+        console.error("Failed to fetch predictions:", error);
+      }
+    };
+
+    void fetchMyPredictions();
+  }, [isAuthenticated, match?.matchId]);
+
+  const existingPrediction = myPredictions.find(
+    (prediction) => prediction.targetSeq === (match?.currentSeq ?? 0) + 1,
+  );
+
+  const latestPrediction = [...myPredictions].sort(
+    (a, b) => b.targetSeq - a.targetSeq,
+  )[0];
+
+  const handleAskAI = async (selectedQuestion?: string) => {
+    if (!match) return;
+
+    const finalQuestion = (selectedQuestion ?? question).trim();
+
+    if (finalQuestion.length < 3) {
+      setAiError("Please enter a question.");
+      return;
+    }
+
+    try {
+      setAiLoading(true);
+      setAiError("");
+      setAiAnswer("");
+
+      const response = await API<{
+        success: boolean;
+        answer: string;
+      }>("POST", URL_PATH.Ask, {
+        matchId: match.matchId,
+        question: finalQuestion,
+      });
+
+      setAiAnswer(response.answer);
+      setQuestion(finalQuestion);
+    } catch (error: any) {
+      console.error("AI question failed:", error);
+
+      setAiError(
+        error.response?.data?.message ||
+          "Unable to get an answer. Please try again.",
+      );
+    } finally {
+      setAiLoading(false);
+    }
+  };
 
   // 3. Helper functions
   const getBallLabel = (ball: Ball) => {
@@ -193,15 +368,39 @@ export default function MatchDetailsPage() {
   };
 
   const getBallStyle = (ball: Ball) => {
-    if (ball.wickets > 0) return "bg-red-600 text-white";
-    if (ball.runs === 6) return "bg-green-600 text-white";
-    if (ball.runs === 4) return "bg-blue-600 text-white";
-    return "bg-slate-100 text-slate-800";
+    if (ball.wickets > 0) {
+      return {
+        backgroundColor: colors.danger,
+        color: colors.textLight,
+      };
+    }
+
+    if (ball.runs === 6) {
+      return {
+        backgroundColor: colors.success,
+        color: colors.textLight,
+      };
+    }
+
+    if (ball.runs === 4) {
+      return {
+        backgroundColor: colors.info,
+        color: colors.textLight,
+      };
+    }
+
+    return {
+      backgroundColor: colors.surfaceSecondary,
+      color: colors.textPrimary,
+    };
   };
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-slate-50">
+      <div
+        className="min-h-screen"
+        style={{ backgroundColor: colors.background }}
+      >
         <Navbar />
         <div className="p-10 text-center text-slate-600">
           Loading match details...
@@ -212,7 +411,10 @@ export default function MatchDetailsPage() {
 
   if (error || !match) {
     return (
-      <div className="min-h-screen bg-slate-50">
+      <div
+        className="min-h-screen"
+        style={{ backgroundColor: colors.background }}
+      >
         <Navbar />
         <div className="p-10 text-center">
           <p className="text-red-600">{error || "Match not found."}</p>
@@ -225,122 +427,492 @@ export default function MatchDetailsPage() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50">
+    <div
+      className="min-h-screen"
+      style={{ backgroundColor: colors.background }}
+    >
       <Navbar />
 
-      <main className="mx-auto max-w-6xl px-6 py-8">
+      <main className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
         <Link to="/" className="text-sm font-semibold text-blue-700">
           ← Back to Home
         </Link>
 
-        {/* Match Header */}
-        <section className="mt-6 rounded-2xl bg-white p-6 shadow-sm">
+
+{/* Match Header */}
+<section
+  className="mt-6 rounded-2xl border p-4 shadow-sm sm:p-6"
+  style={{
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+  }}
+>
+  <div className="flex flex-wrap items-center justify-between gap-3">
+    <span
+      className="rounded-full px-3 py-1 text-xs font-bold"
+      style={{
+        backgroundColor: `${colors.live}18`,
+        color: colors.live,
+      }}
+    >
+      {match.status.toUpperCase()}
+    </span>
+
+    <span
+      className="max-w-full break-words text-sm sm:text-right"
+      style={{ color: colors.textSecondary }}
+    >
+      {match.venue}
+    </span>
+  </div>
+
+  <h1
+    className="mt-5 break-words text-xl font-extrabold sm:text-2xl"
+    style={{ color: colors.textPrimary }}
+  >
+    {match.teamA.name} vs {match.teamB.name}
+  </h1>
+
+  {/* Responsive Scoreboard */}
+  <div className="mt-6 grid grid-cols-2 gap-3 sm:gap-6">
+    <div className="min-w-0">
+      <p
+        className="break-words text-sm font-semibold sm:text-base"
+        style={{ color: colors.textSecondary }}
+      >
+        {match.teamA.name}
+      </p>
+
+      <p
+        className="mt-2 whitespace-nowrap text-2xl font-extrabold sm:text-4xl"
+        style={{ color: colors.primary }}
+      >
+        {match.score.runs}/{match.score.wickets}
+      </p>
+
+      <p
+        className="mt-2 text-xs sm:text-sm"
+        style={{ color: colors.textSecondary }}
+      >
+        Overs: {match.score.overs}
+      </p>
+    </div>
+
+    <div className="min-w-0">
+      <p
+        className="break-words text-sm font-semibold sm:text-base"
+        style={{ color: colors.textSecondary }}
+      >
+        {match.teamB.name}
+      </p>
+
+      <p
+        className="mt-2 break-words text-base font-bold sm:text-xl"
+        style={{ color: colors.textMuted }}
+      >
+        Yet to bat
+      </p>
+    </div>
+  </div>
+
+  <div
+    className="mt-6 border-t pt-4 text-sm"
+    style={{
+      borderColor: colors.border,
+      color: colors.textSecondary,
+    }}
+  >
+    Total deliveries recorded: {match.currentSeq}
+  </div>
+</section>
+
+
+        {/* Prediction Panel */}
+        <section
+          className="mt-8 rounded-2xl p-6 shadow-sm"
+          style={{
+            backgroundColor: colors.surface,
+            borderColor: colors.border,
+          }}
+        >
           <div className="flex items-center justify-between">
-            <span className="rounded-full bg-red-100 px-3 py-1 text-xs font-bold text-red-600">
-              {match.status.toUpperCase()}
-            </span>
+  <h2 className="text-lg font-bold sm:text-xl" style={{ color: colors.textPrimary }}>
+  Predict the Next Ball
+</h2>
 
-            <span className="text-sm text-slate-500">
-              {match.venue}
+            <span className="rounded-full bg-green-100 px-3 py-1 text-xs font-bold text-green-700">
+              LIVE
             </span>
           </div>
 
-          <h1 className="mt-6 text-2xl font-extrabold text-slate-900">
-            {match.teamA.name} vs {match.teamB.name}
-          </h1>
-
-          {/* Scoreboard */}
-          <div className="mt-8 grid grid-cols-2 gap-6">
-            <div>
-              <p className="font-semibold text-slate-700">
-                {match.teamA.name}
+          {!isAuthenticated ? (
+            <div className="mt-5 rounded-xl bg-slate-50 p-5 text-center">
+              <p className="text-slate-600">
+                Log in to participate in match predictions.
               </p>
 
-              <p className="mt-2 text-4xl font-extrabold text-slate-900">
-                {match.score.runs}/{match.score.wickets}
-              </p>
-
-              <p className="mt-2 text-sm text-slate-500">
-                Overs: {match.score.overs}
-              </p>
+              <Link
+                to="/login"
+                state={{ from: `/match/${match.matchId}` }}
+                className="mt-3 inline-block font-bold text-blue-600 hover:underline"
+              >
+                Login to Predict
+              </Link>
             </div>
-
-            <div>
-              <p className="font-semibold text-slate-700">
-                {match.teamB.name}
-              </p>
-
-              <p className="mt-3 text-xl font-bold text-slate-500">
-                Yet to bat
-              </p>
-            </div>
-          </div>
-
-          <div className="mt-6 border-t pt-4 text-sm text-slate-500">
-            Total deliveries recorded: {match.currentSeq}
-          </div>
-        </section>
-
-        {/* Ball by Ball */}
-        <section className="mt-8 rounded-2xl bg-white p-6 shadow-sm">
-          <div className="flex items-center justify-between">
-            <h2 className="text-xl font-bold text-slate-900">
-              Ball-by-Ball Commentary
-            </h2>
-
-            <span className="text-sm text-slate-500">
-              {balls.length} Deliveries
-            </span>
-          </div>
-
-          {balls.length === 0 ? (
-            <p className="mt-6 text-slate-500">
-              No deliveries recorded yet.
+          ) : match.status !== "live" ? (
+            <p className="mt-5 text-slate-500">
+              Predictions are available only during live matches.
             </p>
           ) : (
-            <div className="mt-6 space-y-4">
-              {[...balls].reverse().map((ball) => (
-                <div
-                  key={ball._id}
-                  className="flex gap-4 border-b border-slate-100 pb-4"
-                >
-                  <div className="flex-shrink-0">
-                    <span
-                      className={`flex h-10 min-w-10 items-center justify-center rounded-full px-2 font-bold ${getBallStyle(ball)}`}
-                    >
-                      {getBallLabel(ball)}
-                    </span>
-                  </div>
+            <>
+              {/* Previous Prediction */}
+              {latestPrediction && (
+                <div className="mt-5 rounded-xl border border-blue-200 bg-blue-50 p-3 sm:p-4">
+                  <h3 className="font-bold text-blue-800">
+                    Your Previous Prediction
+                  </h3>
 
-                  <div className="min-w-0 flex-1">
-                    <p className="font-semibold text-slate-800">
-                      Over {ball.over + 1}.{ball.ball}
-                    </p>
+                  <p className="mt-2 text-sm text-slate-700">
+                    Runs: {latestPrediction.predictedRuns} | Wicket:{" "}
+                    {latestPrediction.predictedWicket ? "Yes" : "No"}
+                  </p>
 
-                    <p className="mt-1 text-sm text-slate-600">
-                      {ball.batter} vs {ball.bowler}
-                    </p>
-
-                    <p className="mt-2 text-sm text-slate-700">
-                      {ball.commentary}
-                    </p>
-
-                    {ball.aiCommentary && (
-                      <div className="mt-3 rounded-lg bg-blue-50 p-3">
-                        <p className="text-xs font-bold text-blue-700">
-                          AI COMMENTARY
-                        </p>
-                        <p className="mt-1 text-sm text-blue-900">
-                          {ball.aiCommentary}
-                        </p>
-                      </div>
-                    )}
-                  </div>
+                  <p className="mt-2 text-sm text-blue-700">
+                    {latestPrediction.isScored
+                      ? `Points earned: ${latestPrediction.points}`
+                      : "Waiting for prediction scoring..."}
+                  </p>
                 </div>
+              )}
+
+              {/* Current Delivery Prediction */}
+              {existingPrediction ? (
+                <div className="mt-5 rounded-xl border border-green-200 bg-green-50 p-5">
+                  <h3 className="font-bold text-green-800">
+                    Prediction Submitted!
+                  </h3>
+
+                  <p className="mt-2 text-sm text-slate-700">
+                    Runs: {existingPrediction.predictedRuns}
+                  </p>
+
+                  <p className="text-sm text-slate-700">
+                    Wicket: {existingPrediction.predictedWicket ? "Yes" : "No"}
+                  </p>
+
+                  <p className="mt-3 text-sm text-green-700">
+                    Waiting for the delivery...
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <div className="mt-6">
+                    <p className="mb-3 font-semibold text-slate-700">
+                      How many runs will the next delivery score?
+                    </p>
+
+                    <div className="grid grid-cols-4 gap-3 sm:grid-cols-7">
+                      {[0, 1, 2, 3, 4, 5, 6].map((runs) => (
+                        <button
+                          key={runs}
+                          type="button"
+                          onClick={() => setPredictedRuns(runs)}
+                          className={`rounded-xl border py-3 font-bold transition ${
+                            predictedRuns === runs
+                              ? "border-blue-600 bg-blue-600 text-white"
+                              : "border-slate-200 bg-white text-slate-700 hover:border-blue-400"
+                          }`}
+                        >
+                          {runs}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="mt-6">
+                    <p className="mb-3 font-semibold text-slate-700">
+                      Will the next delivery result in a wicket?
+                    </p>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setPredictedWicket(false)}
+                        className={`rounded-xl border py-3 font-semibold ${
+                          !predictedWicket
+                            ? "border-green-600 bg-green-600 text-white"
+                            : "border-slate-200 text-slate-700"
+                        }`}
+                      >
+                        No
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setPredictedWicket(true)}
+                        className={`rounded-xl border py-3 font-semibold ${
+                          predictedWicket
+                            ? "border-red-600 bg-red-600 text-white"
+                            : "border-slate-200 text-slate-700"
+                        }`}
+                      >
+                        Yes
+                      </button>
+                    </div>
+                  </div>
+
+                  {predictionError && (
+                    <p className="mt-4 rounded-lg bg-red-50 p-3 text-sm text-red-700">
+                      {predictionError}
+                    </p>
+                  )}
+
+                  {predictionMessage && (
+                    <p className="mt-4 rounded-lg bg-green-50 p-3 text-sm text-green-700">
+                      {predictionMessage}
+                    </p>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleSubmitPrediction}
+                    disabled={predictionLoading || predictedRuns === null}
+                    className="mt-6 w-full rounded-xl bg-blue-600 px-5 py-3 font-bold text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-400"
+                  >
+                    {predictionLoading ? "Submitting..." : "Submit Prediction"}
+                  </button>
+
+                  <p className="mt-3 text-center text-xs text-slate-500">
+                    Runs prediction: 10 points · Wicket prediction: 5 points
+                  </p>
+                </>
+              )}
+            </>
+          )}
+        </section>
+
+
+{/* Ball by Ball */}
+<section
+  className="mt-8 rounded-2xl p-6 shadow-sm"
+  style={{
+    backgroundColor: colors.surface,
+    border: `1px solid ${colors.border}`,
+  }}
+>
+  <div className="flex items-center justify-between">
+    <div>
+      <h2
+        className="text-xl font-bold"
+        style={{ color: colors.textPrimary }}
+      >
+        Ball-by-Ball Commentary
+      </h2>
+
+      <p className="mt-1 text-sm" style={{ color: colors.textSecondary }}>
+        Live delivery updates
+      </p>
+    </div>
+
+    <span
+      className="rounded-full px-3 py-1 text-sm font-semibold"
+      style={{
+        backgroundColor: "#FEE2E2",
+        color: colors.danger,
+      }}
+    >
+      {balls.length} Deliveries
+    </span>
+  </div>
+
+  {balls.length === 0 ? (
+    <p className="mt-6 text-sm" style={{ color: colors.textSecondary }}>
+      No deliveries recorded yet.
+    </p>
+  ) : (
+    <div
+      className="mt-6 max-h-[450px] overflow-y-auto pr-3"
+      style={{
+        scrollbarWidth: "thin",
+        scrollbarColor: `${colors.disabled} transparent`,
+      }}
+    >
+      <div className="space-y-4">
+        {[...balls].reverse().map((ball) => (
+          <div
+            key={ball._id}
+            className="flex gap-4 border-b pb-4"
+            style={{ borderColor: colors.border }}
+          >
+            <div className="flex-shrink-0">
+              <span
+                className="flex h-10 min-w-10 items-center justify-center rounded-full px-2 font-bold"
+                style={getBallStyle(ball)}
+              >
+                {getBallLabel(ball)}
+              </span>
+            </div>
+
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p
+                  className="font-semibold"
+                  style={{ color: colors.textPrimary }}
+                >
+                  Over {ball.over + 1}.{ball.ball}
+                </p>
+
+                <span
+                  className="text-xs"
+                  style={{ color: colors.textMuted }}
+                >
+                  Ball #{ball.seq}
+                </span>
+              </div>
+
+              <p
+                className="mt-1 text-sm"
+                style={{ color: colors.textSecondary }}
+              >
+                {ball.batter} vs {ball.bowler}
+              </p>
+
+              <p
+                className="mt-2 text-sm leading-6"
+                style={{ color: colors.textPrimary }}
+              >
+                {ball.commentary}
+              </p>
+
+              {ball.aiCommentary && (
+                <div
+                  className="mt-3 rounded-lg p-3"
+                  style={{ backgroundColor: "#EFF6FF" }}
+                >
+                  <p
+                    className="text-xs font-bold"
+                    style={{ color: colors.info }}
+                  >
+                    AI COMMENTARY
+                  </p>
+
+                  <p
+                    className="mt-1 text-sm leading-6"
+                    style={{ color: "#1E3A8A" }}
+                  >
+                    {ball.aiCommentary}
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )}
+</section>
+
+        {/* AI Match Q&A */}
+        <section
+          className="mt-8 rounded-2xl p-6 shadow-sm"
+          style={{
+            backgroundColor: colors.surface,
+            borderColor: colors.border,
+          }}
+        >
+          <div className="flex items-center gap-3">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-purple-100 text-xl">
+              🤖
+            </div>
+
+            <div>
+              <h2 className="text-xl font-bold text-slate-900">
+                Ask KrikBuzz AI
+              </h2>
+              <p className="text-sm text-slate-500">
+                Ask questions about this cricket match.
+              </p>
+            </div>
+          </div>
+
+          <form
+            className="mt-6 flex flex-col gap-3 sm:flex-row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleAskAI();
+            }}
+          >
+            <input
+              type="text"
+              value={question}
+              onChange={(e) => setQuestion(e.target.value)}
+              placeholder="e.g. What happened in the last few deliveries?"
+              maxLength={500}
+              className="min-w-0 flex-1 rounded-xl border border-slate-200 px-4 py-3 outline-none focus:border-purple-500 focus:ring-2 focus:ring-purple-100"
+            />
+
+            <button
+              type="submit"
+              disabled={aiLoading || question.trim().length < 3}
+              className="rounded-xl bg-purple-600 px-6 py-3 font-bold text-white hover:bg-purple-700 disabled:cursor-not-allowed disabled:bg-slate-400"
+            >
+              {aiLoading ? "Thinking..." : "Ask AI"}
+            </button>
+          </form>
+
+          <div className="mt-5">
+            <p className="mb-3 text-sm font-semibold text-slate-600">
+              Suggested questions
+            </p>
+
+            <div className="flex flex-wrap gap-2">
+              {[
+                "What happened in the last few deliveries?",
+                "What is the current match score?",
+                "Who are the current batter and bowler?",
+                "How many wickets have fallen?",
+              ].map((item) => (
+                <button
+                  key={item}
+                  type="button"
+                  disabled={aiLoading}
+                  onClick={() => void handleAskAI(item)}
+                  className="rounded-full border border-slate-200 px-3 py-2 text-sm text-slate-700 hover:border-purple-400 hover:bg-purple-50 disabled:opacity-50"
+                >
+                  {item}
+                </button>
               ))}
+            </div>
+          </div>
+
+          {aiError && (
+            <div className="mt-5 rounded-xl bg-red-50 p-4 text-sm text-red-700">
+              {aiError}
+            </div>
+          )}
+
+          {aiLoading && (
+            <div className="mt-5 rounded-xl bg-purple-50 p-4 text-sm text-purple-700">
+              KrikBuzz AI is analyzing the match...
+            </div>
+          )}
+
+          {aiAnswer && !aiLoading && (
+            <div className="mt-5 rounded-xl border border-purple-100 bg-purple-50 p-5">
+              <h3 className="mb-3 font-bold text-purple-800">
+                KrikBuzz AI Answer
+              </h3>
+
+              <div className="whitespace-pre-wrap text-sm leading-7 text-slate-800">
+                {aiAnswer}
+              </div>
             </div>
           )}
         </section>
+
+        {match && (
+          <ChatPanel matchId={match.matchId} currentSeq={match.currentSeq} />
+        )}
       </main>
     </div>
   );

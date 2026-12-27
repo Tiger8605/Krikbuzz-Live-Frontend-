@@ -5,6 +5,7 @@ import SignupPage from "./screens/SignupPage";
 import LoginPage from "./screens/LoginPage";
 import ProtectedRoute from "./ui/Components/ProtectedRoute";
 import MatchDetailsPage from "./screens/MatchDetailsPage";
+import LeaderboardPage from "./screens/LeaderboardPage";
 
 export default function App() {
   return (
@@ -15,6 +16,7 @@ export default function App() {
         <Route path="/signup" element={<SignupPage />} />
         <Route path="/login" element={<LoginPage />} />
         <Route path="/match/:id" element={<MatchDetailsPage />} />
+        <Route path="/leaderboard" element={<LeaderboardPage />} />
 
         {/* Protected Routes */}
         <Route element={<ProtectedRoute />}>
