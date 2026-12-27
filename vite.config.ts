@@ -6,4 +6,10 @@ import tailwindcss from '@tailwindcss/vite';
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+
+    preview: {
+    allowedHosts: [
+      "krikbuzz-live-frontend-m0ne.onrender.com",
+    ],
+  },
 })
