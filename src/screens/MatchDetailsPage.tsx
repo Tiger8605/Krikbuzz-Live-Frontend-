@@ -11,23 +11,42 @@ interface Team {
   shortName: string;
 }
 
+interface InningsScore {
+  innings: number;
+  battingTeam: "teamA" | "teamB";
+  runs: number;
+  wickets: number;
+  legalBalls: number;
+  overs: string;
+  completed: boolean;
+}
+
 interface Match {
+  _id?: string;
   matchId: string;
   teamA: Team;
   teamB: Team;
   venue: string;
+  format: "T20";
   status: "upcoming" | "live" | "completed";
+  currentInnings: number;
+  battingTeam: "teamA" | "teamB";
+  target: number | null;
+  inningsScores: InningsScore[];
   score: {
     runs: number;
     wickets: number;
-    overs: number;
+    overs: string;
   };
   currentSeq: number;
+  winner: string | null;
+  result: string;
 }
 
 interface Ball {
   _id: string;
   seq: number;
+  innings: number;
   over: number;
   ball: number;
   batter: string;
@@ -152,8 +171,6 @@ export default function MatchDetailsPage() {
             if (typeof ball.seq !== "number") return;
             if (ball.seq <= lastSeqRef.current) return;
 
-            lastSeqRef.current = ball.seq;
-
             setBalls((previousBalls) => {
               if (previousBalls.some((item) => item.seq === ball.seq)) {
                 return previousBalls;
@@ -162,14 +179,19 @@ export default function MatchDetailsPage() {
               return [...previousBalls, ball];
             });
 
-            // Get the latest authoritative scoreboard
+            // Fetch the latest authoritative match state, as on Home.ts.
             const response = await API<MatchResponse>(
               "GET",
               URL_PATH.MatchById(match.matchId),
             );
 
-            if (isActive) {
+            if (isActive && response.success && response.match) {
               setMatch(response.match);
+              lastSeqRef.current = Math.max(
+                lastSeqRef.current,
+                ball.seq,
+                response.match.currentSeq,
+              );
             }
           }
 
@@ -395,6 +417,32 @@ export default function MatchDetailsPage() {
     };
   };
 
+  // Use inningsScores as the source of truth for each team's scoreboard,
+  // matching the data model and rendering logic used on Home.ts.
+  const teamAInnings = match?.inningsScores.find(
+    (innings) => innings.battingTeam === "teamA",
+  );
+  const teamBInnings = match?.inningsScores.find(
+    (innings) => innings.battingTeam === "teamB",
+  );
+  const currentInningsScore = match
+    ? match.inningsScores.find(
+        (innings) => innings.innings === match.currentInnings,
+      )
+    : undefined;
+  const legalBalls = currentInningsScore?.legalBalls ?? 0;
+  const currentRunRate =
+    match && legalBalls > 0 ? match.score.runs / (legalBalls / 6) : 0;
+  const runsRequired =
+    match?.target !== null && match?.target !== undefined
+      ? Math.max(0, match.target - (match.score?.runs ?? 0))
+      : null;
+  const ballsRemaining = Math.max(0, 120 - legalBalls);
+  const requiredRunRate =
+    runsRequired !== null && ballsRemaining > 0
+      ? runsRequired / (ballsRemaining / 6)
+      : null;
+
   if (loading) {
     return (
       <div
@@ -473,54 +521,73 @@ export default function MatchDetailsPage() {
     {match.teamA.name} vs {match.teamB.name}
   </h1>
 
-  {/* Responsive Scoreboard */}
+  {/* Scoreboard: both team totals come from inningsScores */}
   <div className="mt-6 grid grid-cols-2 gap-3 sm:gap-6">
-    <div className="min-w-0">
-      <p
-        className="break-words text-sm font-semibold sm:text-base"
-        style={{ color: colors.textSecondary }}
-      >
-        {match.teamA.name}
-      </p>
+    {[{ team: match.teamA, innings: teamAInnings, key: "teamA" },
+      { team: match.teamB, innings: teamBInnings, key: "teamB" }].map(
+      ({ team, innings, key }) => (
+        <div key={key} className="min-w-0 rounded-xl border p-3 sm:p-4" style={{ borderColor: colors.border }}>
+          <p
+            className="break-words text-sm font-semibold sm:text-base"
+            style={{ color: colors.textSecondary }}
+          >
+            {team.name} ({team.shortName})
+            {match.battingTeam === key && match.status === "live" && (
+              <span className="ml-2 text-xs font-bold" style={{ color: colors.live }}>
+                BATTING
+              </span>
+            )}
+          </p>
 
-      <p
-        className="mt-2 whitespace-nowrap text-2xl font-extrabold sm:text-4xl"
-        style={{ color: colors.primary }}
-      >
-        {match.score.runs}/{match.score.wickets}
-      </p>
+          <p
+            className="mt-2 whitespace-nowrap text-2xl font-extrabold sm:text-4xl"
+            style={{ color: innings ? colors.primary : colors.textMuted }}
+          >
+            {innings ? `${innings.runs}/${innings.wickets}` : "Yet to bat"}
+          </p>
 
-      <p
-        className="mt-2 text-xs sm:text-sm"
-        style={{ color: colors.textSecondary }}
-      >
-        Overs: {match.score.overs}
-      </p>
-    </div>
-
-    <div className="min-w-0">
-      <p
-        className="break-words text-sm font-semibold sm:text-base"
-        style={{ color: colors.textSecondary }}
-      >
-        {match.teamB.name}
-      </p>
-
-      <p
-        className="mt-2 break-words text-base font-bold sm:text-xl"
-        style={{ color: colors.textMuted }}
-      >
-        Yet to bat
-      </p>
-    </div>
+          {innings && (
+            <p className="mt-2 text-xs sm:text-sm" style={{ color: colors.textSecondary }}>
+              Overs: {innings.overs}
+              {innings.completed ? " · Innings completed" : ""}
+            </p>
+          )}
+        </div>
+      ),
+    )}
   </div>
+
+  {match.status === "live" && (
+    <div className="mt-6 rounded-xl p-4" style={{ backgroundColor: colors.background }}>
+      <p className="font-semibold" style={{ color: colors.textPrimary }}>
+        {match.currentInnings === 1 ? "1st Innings" : "2nd Innings"}
+        {" · "}
+        {match.battingTeam === "teamA" ? match.teamA.name : match.teamB.name} batting
+      </p>
+      <div className="mt-3 flex flex-wrap gap-x-6 gap-y-2 text-sm" style={{ color: colors.textSecondary }}>
+        <span>CRR: {currentRunRate.toFixed(2)}</span>
+        {match.target !== null && (
+          <>
+            <span>Target: {match.target}</span>
+            <span>Need {runsRequired} runs from {ballsRemaining} balls</span>
+            {requiredRunRate !== null && <span>RRR: {requiredRunRate.toFixed(2)}</span>}
+          </>
+        )}
+      </div>
+    </div>
+  )}
+
+  {match.status === "completed" && (
+    <div className="mt-6 rounded-xl p-4" style={{ backgroundColor: colors.background }}>
+      <p className="font-semibold" style={{ color: colors.textPrimary }}>
+        {match.result || (match.winner ? `${match.winner} won the match` : "Match completed")}
+      </p>
+    </div>
+  )}
 
   <div
     className="mt-6 border-t pt-4 text-sm"
-    style={{
-      borderColor: colors.border,
-      color: colors.textSecondary,
-    }}
+    style={{ borderColor: colors.border, color: colors.textSecondary }}
   >
     Total deliveries recorded: {match.currentSeq}
   </div>
@@ -540,8 +607,11 @@ export default function MatchDetailsPage() {
   Predict the Next Ball
 </h2>
 
-            <span className="rounded-full bg-green-100 px-3 py-1 text-xs font-bold text-green-700">
-              LIVE
+            <span
+              className="rounded-full px-3 py-1 text-xs font-bold"
+              style={{ backgroundColor: `${colors.live}18`, color: colors.live }}
+            >
+              {match.status.toUpperCase()}
             </span>
           </div>
 
